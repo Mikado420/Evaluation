@@ -132,27 +132,48 @@ function sjNorm(s) { // Shift_JISで表せる文字に揃える（ファイル�
   for (const ch of s) { const cp = ch.codePointAt(0); o += cp < 0x80 || m.has(ch) ? ch : m.has(SJ_FALLBACK[ch]) ? SJ_FALLBACK[ch] : '_'; }
   return o;
 }
+// 音源の出力名：拡張子は元の音源に合わせる（打ち間違えた音源拡張子は付け替える）
+function audioOutName(name, ext) { return safeName(sjNorm(String(name).trim()).replace(/\.(ogg|mp3|wav|opus|flac)$/i, '')) + ext; }
 function makePlan(charts, order, opt) { // opt: {prefix, audioMode, audioName, flat}
+  // 各譜面の outName / outDir / outAudio があれば、出力のファイル名・フォルダ名・音源名をそれで置き換える
   const byId = new Map(charts.map(c => [c.id, c]));
-  const count = {}, seen = {}, used = new Set();
+  const count = {}, seen = {}, used = new Set(), usedBase = new Set();
   for (const id of order) { const g = sjNorm(byId.get(id).group.trim()); count[g] = (count[g] || 0) + 1; }
+  const flatAudio = opt.flat ? (order.map(id => byId.get(id)).find(c => c.outAudio) || {}).outAudio : '';
   return order.map((id, n) => {
     const c = byId.get(id), g = sjNorm(c.group.trim());
     let label = '';
     if (count[g] >= 2) { label = letters(seen[g] || 0); seen[g] = (seen[g] || 0) + 1; }
     const display = label ? `${g}【${label}】` : g;
-    const base = safeName(label ? `${g} ${label}` : g);
+    const autoBase = safeName(label ? `${g} ${label}` : g);
+    let base = c.outName ? safeName(sjNorm(c.outName.trim())) : autoBase;
     const ext = c.audio ? (c.audio.name.match(/\.[^.]+$/) || ['.ogg'])[0].toLowerCase() : '.ogg';
     // 音源名は曲名のみ（譜面ラベル A/B… は付けない）。WAVE: もこの名前になる
     const song = safeName(g) + ext;
-    if (opt.flat) return { id, n: n + 1, label, display, base, folder: '', audioName: song, chart: c };
-    let folder = (opt.prefix ? String(n + 1).padStart(2, '0') + ' ' : '') + base, k = 2;
-    while (used.has(folder)) folder = `${opt.prefix ? String(n + 1).padStart(2, '0') + ' ' : ''}${base} (${k++})`;
-    used.add(folder);
+    if (opt.flat) {
+      // 同じフォルダに並ぶので、名前が重なったら (2) を付ける
+      for (let k = 2, b0 = base; usedBase.has(base.toLowerCase()); k++) base = `${b0} (${k})`;
+      usedBase.add(base.toLowerCase());
+      return { id, n: n + 1, label, display, base, autoBase, folder: '', pre: '', dirBase: '', autoDir: '', audioName: flatAudio ? audioOutName(flatAudio, ext) : song, autoAudio: song, chart: c };
+    }
+    const pre = opt.prefix ? String(n + 1).padStart(2, '0') + ' ' : '';
+    const dirBase = c.outDir ? safeName(sjNorm(c.outDir.trim())) : autoBase;
+    let folder = pre + dirBase, k = 2;
+    while (used.has(folder.toLowerCase())) folder = `${pre}${dirBase} (${k++})`;
+    used.add(folder.toLowerCase());
     let audioName = song;
     if (opt.audioMode === 'fixed' && opt.audioName.trim()) { audioName = safeName(opt.audioName.trim()); if (!/\.[^.]+$/.test(audioName)) audioName += ext; }
-    return { id, n: n + 1, label, display, base, folder, audioName, chart: c };
+    if (c.outAudio) audioName = audioOutName(c.outAudio, ext);
+    return { id, n: n + 1, label, display, base, autoBase, folder, pre, dirBase, autoDir: autoBase, audioName, autoAudio: song, chart: c };
   });
+}
+// 編集した TJA を、なるべく元の文字コードのまま書き戻す（Shift_JIS で表せない文字があれば UTF-8(BOM)）
+function encodeText(text, enc) {
+  const bom = t => { const b = new TextEncoder().encode(t), u = new Uint8Array(b.length + 3); u.set([0xEF, 0xBB, 0xBF]); u.set(b, 3); return u; };
+  if (enc === 'Shift_JIS') { const m = sjMap(); return [...text].every(ch => ch.codePointAt(0) < 0x80 || m.has(ch)) ? encodeSJIS(text) : bom(text); }
+  if (enc === 'UTF-8(BOM)') return bom(text);
+  if (enc === 'UTF-16') { const u = new Uint8Array(2 + text.length * 2); u[0] = 0xFF; u[1] = 0xFE; for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); u[2 + i * 2] = c & 255; u[3 + i * 2] = c >> 8; } return u; }
+  return new TextEncoder().encode(text);
 }
 
 /* ---- 集計 ---- */

@@ -1,4 +1,4 @@
-const VER = '1.10.0';
+const VER = '1.11.0';
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k) || 'null'); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
@@ -71,7 +71,7 @@ function saveMeta() {
   clearTimeout(metaT);
   metaT = setTimeout(() => IDB.set('packmeta', {
     root: $('#root').value,
-    order, edits: Object.fromEntries(charts.map(c => [c.id, { group: c.group, author: c.author }]))
+    order, edits: Object.fromEntries(charts.map(c => [c.id, { group: c.group, author: c.author, outName: c.outName || '', outDir: c.outDir || '', outAudio: c.outAudio || '' }]))
   }).catch(storeErr), 300);
 }
 let files = [], charts = [], order = [], msgs = [];
@@ -99,7 +99,9 @@ function rebuild() {
       const name = t.path.slice(t.path.lastIndexOf('/') + 1), { text, enc } = decodeText(t.data);
       const fn = authorFromName(name.replace(/\.tja$/i, '')), title = headerVal(text, 'TITLE') || fn.title, wave = headerVal(text, 'WAVE');
       const a = auds.find(x => wave && (x.path.endsWith('/' + wave) || x.path === wave)) || auds[0], old = prev.get(t.path) || seed[t.path];
-      charts.push({ id: t.path, dir: d, file: name, text, enc, group: old ? old.group : title.trim(), author: old ? old.author : fn.author, audio: a ? { name: a.path.split('/').pop(), data: a.data } : null });
+      charts.push({ id: t.path, dir: d, file: name, text, enc, group: old ? old.group : title.trim(), author: old ? old.author : fn.author,
+        outName: (old && old.outName) || '', outDir: (old && old.outDir) || '', outAudio: (old && old.outAudio) || '',
+        audio: a ? { name: a.path.split('/').pop(), data: a.data } : null });
     }
   }
   calcSameAudio();
@@ -171,44 +173,114 @@ $('#list').addEventListener('click', e => {
 let pv = 'order', sheetId = null, sheetMode = 'out';
 const kb = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 const outText = p => transformTja(p.chart.text, { title: p.display, wave: p.audioName, dropSub: false });
+// ファイル一覧：フォルダ・音源は押すとその場で名前を変更、.tja は中身のシートを開く（名前変更・編集・削除はシートで）
+let ren = null; // { k: 'd' | 'a', id }
 function renderTree(plan) {
   const root = rootName(); let total = 0, count = 0, html = '';
+  const isRen = (k, id) => ren && ren.k === k && ren.id === id;
+  const renRow = (cls, k, p, pre, val, ph) => `<div class="tr ${cls} ren">${pre ? `<small>${esc(pre)}</small>` : ''}<input type="text" data-rnin="${k}" data-id="${esc(p.id)}" value="${esc(val)}" placeholder="${esc(ph)}" aria-label="名前" autocomplete="off" spellcheck="false"></div>`;
+  const audRow = (p, n) => isRen('a', p.id) ? renRow('fl au', 'a', p, '', p.audioName, p.autoAudio)
+    : `<button class="tr fl au" data-rn="a" data-id="${esc(p.id)}"><span>${esc(p.audioName)}</span><small>${kb(n)}</small></button>`;
+  const tjaRow = (p, t) => `<button class="tr fl" data-view="${esc(p.id)}"><span>${esc(p.base)}.tja</span><small>${kb(t)}</small></button>`;
   if (plan.length && plan[0].folder === '') {
-    for (const p of plan) { const t = encodeSJIS(outText(p)).length; total += t; count++; html += `<button class="tr fl" data-view="${esc(p.id)}"><span>${esc(p.base)}.tja</span><small>${kb(t)}</small></button>`; }
+    for (const p of plan) { const t = encodeSJIS(outText(p)).length; total += t; count++; html += tjaRow(p, t); }
     const a = plan.find(p => p.chart.audio);
-    if (a) { const n = a.chart.audio.data.length; total += n; count++; html += `<div class="tr fl au"><span>${esc(a.audioName)}</span><small>${kb(n)}</small></div>`; }
+    if (a) { const n = a.chart.audio.data.length; total += n; count++; html += audRow(a, n); }
   } else {
     html = plan.map(p => {
       const t = encodeSJIS(outText(p)).length, n = p.chart.audio ? p.chart.audio.data.length : 0;
       total += t + n; count += p.chart.audio ? 2 : 1;
-      return `<div class="tr fd"><span>${esc(p.folder)}/</span></div>
-        <button class="tr fl" data-view="${esc(p.id)}"><span>${esc(p.base)}.tja</span><small>${kb(t)}</small></button>
-        ${p.chart.audio ? `<div class="tr fl au"><span>${esc(p.audioName)}</span><small>${kb(n)}</small></div>` : ''}`;
+      return (isRen('d', p.id) ? renRow('fd', 'd', p, p.pre, p.dirBase, p.autoDir) : `<button class="tr fd" data-rn="d" data-id="${esc(p.id)}"><span>${esc(p.folder)}/</span></button>`)
+        + tjaRow(p, t) + (p.chart.audio ? audRow(p, n) : '');
     }).join('');
   }
   $('#tree').innerHTML = `<div class="tr rt"><span>${esc(root)}/</span><small>${count}ファイル・${kb(total)}</small></div>${html}`;
 }
+// 名前の変更。空欄か自動の名前と同じなら、自動に戻す
+function rename(k, id, v) {
+  const c = charts.find(x => x.id === id), p = makePlan(charts, order, opt()).find(x => x.id === id); if (!c || !p) return;
+  v = String(v || '').trim();
+  if (k === 't') { v = v.replace(/\.tja$/i, '').trim(); c.outName = !v || safeName(sjNorm(v)) === p.autoBase ? '' : v; }
+  else if (k === 'd') c.outDir = !v || safeName(sjNorm(v)) === p.autoDir ? '' : v;
+  else if (k === 'a') {
+    const ext = p.autoAudio.slice(p.autoAudio.lastIndexOf('.')), val = !v || audioOutName(v, ext) === p.autoAudio ? '' : v;
+    // フォルダ分けしないパックは音源1つを共有するので、全譜面に同じ名前を付ける
+    for (const x of isFlat() ? charts : [c]) x.outAudio = val;
+  }
+  render(); if (sheetId) drawSheet();
+}
+$('#tree').addEventListener('click', e => {
+  const b = e.target.closest('[data-rn]'); if (!b) return;
+  ren = { k: b.dataset.rn, id: b.dataset.id }; render();
+  const i = $('#tree input[data-rnin]'); if (i) { i.focus(); i.select(); }
+});
+$('#tree').addEventListener('keydown', e => {
+  if (!e.target.matches('input[data-rnin]')) return;
+  if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
+  else if (e.key === 'Escape') { ren = null; render(); }
+});
+$('#tree').addEventListener('focusout', e => {
+  if (!ren || !e.target.matches('input[data-rnin]')) return;
+  const r = ren; ren = null; rename(r.k, r.id, e.target.value);
+});
 $$('#packBody .ttl button.t').forEach(b => b.onclick = () => { pv = b.dataset.p; $$('#packBody .ttl button.t').forEach(x => x.setAttribute('aria-pressed', x === b)); $('#list').hidden = pv !== 'order'; $('#tree').hidden = pv !== 'files'; render(); });
-function openSheet(id) { sheetId = id; $('#sheet').hidden = false; document.body.style.overflow = 'hidden'; drawSheet(); }
-function closeSheet() { sheetId = null; $('#sheet').hidden = true; document.body.style.overflow = ''; }
+let shEdit = false, shOrig = '', shDelArm = false, shDelT = null;
+function openSheet(id) { sheetId = id; shEdit = false; shDelReset(); $('#sheet').hidden = false; document.body.style.overflow = 'hidden'; drawSheet(); }
+// 閉じるときは編集中の内容を保存する（取消は「取消」ボタン）
+function closeSheet(keep = true) {
+  if (sheetId && shEdit && keep && $('#shTa').value !== shOrig) saveTja(sheetId, $('#shTa').value);
+  sheetId = null; shEdit = false; shDelReset(); $('#sheet').hidden = true; document.body.style.overflow = '';
+}
 function drawSheet() {
-  const p = makePlan(charts, order, opt()).find(x => x.id === sheetId); if (!p) return closeSheet();
-  $('#shT').textContent = sheetMode === 'out' ? `${filePath(p)}${p.base}.tja` : (p.chart.dir ? p.chart.dir + '/' : '') + p.chart.file;
+  const p = makePlan(charts, order, opt()).find(x => x.id === sheetId); if (!p) return closeSheet(false);
+  const src = shEdit || sheetMode === 'src';
+  $('#shT').textContent = src ? (p.chart.dir ? p.chart.dir + '/' : '') + p.chart.file : `${filePath(p)}${p.base}.tja`;
   $$('#shSeg button').forEach(x => x.setAttribute('aria-pressed', x.dataset.s === sheetMode));
+  if (document.activeElement !== $('#shName')) $('#shName').value = p.base;
+  $('#shName').placeholder = p.autoBase;
+  $('#shSeg').hidden = shEdit; $('#shB').hidden = shEdit; $('#shTa').hidden = !shEdit; $('#shCancel').hidden = !shEdit;
+  $('#shEdit').textContent = shEdit ? '保存' : '編集'; $('#shEdit').classList.toggle('arm', shEdit);
+  $('#shE').textContent = shEdit ? 'TITLE・WAVE・MAKERは出力で置換' : sheetMode === 'out' ? 'Shift_JIS' : p.chart.enc;
+  if (shEdit) return;
   const lines = (sheetMode === 'out' ? outText(p) : p.chart.text).split(/\r?\n/);
   $('#shB').innerHTML = lines.map((l, i) => `<span class="ln">${i + 1}</span>${esc(l) || ' '}`).join('\n');
-  $('#shE').textContent = sheetMode === 'out' ? 'Shift_JIS' : p.chart.enc;
 }
+// 元の TJA を書き換える（改行コード・文字コードは元に合わせる）。音源の対応付けは WAVE: で取り直す
+function saveTja(id, text) {
+  const c = charts.find(x => x.id === id), f = files.find(x => x.path === id); if (!c || !f) return;
+  if (c.text.includes('\r\n')) text = text.replace(/\r?\n/g, '\r\n');
+  f.data = encodeText(text, c.enc);
+  IDB.putFiles([f]).catch(storeErr);
+  rebuild();
+}
+function shDelReset() { shDelArm = false; clearTimeout(shDelT); const b = $('#shDel'); b.classList.remove('arm'); b.textContent = '削除'; }
 document.addEventListener('click', e => { const v = e.target.closest('[data-view]'); if (v) openSheet(v.dataset.view); });
 $$('#shSeg button').forEach(b => b.onclick = () => { sheetMode = b.dataset.s; drawSheet(); });
-$('#shX').onclick = closeSheet;
+$('#shEdit').onclick = () => {
+  if (!shEdit) {
+    const c = charts.find(x => x.id === sheetId); if (!c) return;
+    shEdit = true; shOrig = c.text.replace(/\r\n/g, '\n'); $('#shTa').value = shOrig; drawSheet(); $('#shTa').focus(); $('#shTa').setSelectionRange(0, 0); $('#shTa').scrollTop = 0;
+    return;
+  }
+  if ($('#shTa').value !== shOrig) saveTja(sheetId, $('#shTa').value);
+  shEdit = false; drawSheet(); flash($('#shEdit'), '✓ 保存');
+};
+$('#shCancel').onclick = () => { shEdit = false; drawSheet(); };
+$('#shName').addEventListener('change', e => { if (sheetId) rename('t', sheetId, e.target.value); });
+$('#shName').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } });
+$('#shDel').onclick = () => {
+  if (!sheetId) return;
+  if (!shDelArm) { shDelArm = true; const b = $('#shDel'); b.classList.add('arm'); b.textContent = 'もう一度押して削除'; shDelT = setTimeout(shDelReset, 3000); return; }
+  const id = sheetId; closeSheet(false); removeChart(id);
+};
+$('#shX').onclick = () => closeSheet();
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
 addEventListener('keydown', e => { if (e.key === 'Escape' && sheetId) closeSheet(); });
 $('#list').addEventListener('change', e => { const g = e.target.dataset.g; if (g) { charts.find(x => x.id === g).group = e.target.value; render(); } });
 $('#list').addEventListener('input', e => { const a = e.target.dataset.a; if (a) { charts.find(x => x.id === a).author = e.target.value; saveMeta(); } });
 $('#root').addEventListener('input', saveMeta);
 $('#fFiles').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
-$('#clear').onclick = () => { files = []; charts = []; order = []; msgs = []; render(); saveFiles(); closeSheet(); };
+$('#clear').onclick = () => { closeSheet(false); files = []; charts = []; order = []; msgs = []; render(); saveFiles(); };
 $('#shuffle').onclick = () => shuffle();
 const dz = $('#drop');
 ['dragenter', 'dragover'].forEach(t => dz.addEventListener(t, e => { e.preventDefault(); dz.classList.add('on'); }));
