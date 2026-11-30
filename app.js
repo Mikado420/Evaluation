@@ -46,48 +46,73 @@ const IDB = {
   db: null,
   open() {
     return this.db || (this.db = new Promise((res, rej) => {
-      const r = indexedDB.open('taikai', 2);
-      r.onupgradeneeded = () => { const d = r.result; if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv'); if (!d.objectStoreNames.contains('files')) d.createObjectStore('files', { keyPath: 'path' }); };
-      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      const r = indexedDB.open('taikai', 3);
+      r.onupgradeneeded = () => {
+        const d = r.result, t = r.transaction;
+        if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv');
+        // ファイルはパックごと（key = パックID|パス）
+        if (!d.objectStoreNames.contains('pfiles')) d.createObjectStore('pfiles', { keyPath: 'key' }).createIndex('pack', 'pack');
+        // 旧形式（パック1つ）のファイルを最初のパック p0 に移す
+        if (d.objectStoreNames.contains('files')) {
+          const np = t.objectStore('pfiles');
+          t.objectStore('files').openCursor().onsuccess = e => { const c = e.target.result; if (c) { np.put({ key: 'p0|' + c.value.path, pack: 'p0', path: c.value.path, blob: c.value.blob }); c.continue(); } else d.deleteObjectStore('files'); };
+        }
+      };
+      r.onsuccess = () => { const d = r.result; d.onversionchange = () => d.close(); res(d); }; r.onerror = () => rej(r.error);
     }));
   },
   async tx(store, mode, fn) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction(store, mode), o = fn(t.objectStore(store)); t.oncomplete = () => res(o && o.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); },
   get(k) { return this.tx('kv', 'readonly', st => st.get(k)); },
   set(k, v) { return this.tx('kv', 'readwrite', st => { st.put(v, k); }); },
-  allFiles() { return this.tx('files', 'readonly', st => st.getAll()); },
-  putFiles(list) { return this.tx('files', 'readwrite', st => { for (const f of list) st.put({ path: f.path, blob: new Blob([f.data]) }); }); },
-  clearFiles() { return this.tx('files', 'readwrite', st => { st.clear(); }); },
-  delFiles(paths) { return this.tx('files', 'readwrite', st => { for (const p of paths) st.delete(p); }); }
+  del(k) { return this.tx('kv', 'readwrite', st => { st.delete(k); }); },
+  allFiles(pack) { return this.tx('pfiles', 'readonly', st => st.index('pack').getAll(pack)); },
+  putFiles(pack, list) { return this.tx('pfiles', 'readwrite', st => { for (const f of list) st.put({ key: pack + '|' + f.path, pack, path: f.path, blob: new Blob([f.data]) }); }); },
+  clearFiles(pack) { return this.tx('pfiles', 'readwrite', st => { st.index('pack').openKeyCursor(IDBKeyRange.only(pack)).onsuccess = e => { const c = e.target.result; if (c) { st.delete(c.primaryKey); c.continue(); } }; }); },
+  delFiles(pack, paths) { return this.tx('pfiles', 'readwrite', st => { for (const p of paths) st.delete(pack + '|' + p); }); }
 };
+// 譜面パックの一覧。roomId は、そのパックから公開した大会
+let P = { cur: 'p0', list: [{ id: 'p0', name: '譜面パック', roomId: null }] };
+const curPack = () => P.list.find(x => x.id === P.cur);
+const savePacks = () => IDB.set('packs', P).catch(storeErr);
+const newPackId = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 function storeErr(e) { console.warn(e); msgs = [...msgs.filter(m => !m.startsWith('端末')), '端末に保存できませんでした（容量不足の可能性があります）']; $('#msg').innerHTML = msgs.map(m => `<div>${esc(m)}</div>`).join(''); }
 let persistAsked = false;
-function saveFiles(added) {
+function saveFiles(added, pack = P.cur) {
   if (!persistAsked && navigator.storage && navigator.storage.persist) { persistAsked = true; navigator.storage.persist().catch(() => {}); }
-  (added ? IDB.putFiles(added) : IDB.clearFiles()).catch(storeErr);
+  IDB.putFiles(pack, added).catch(storeErr);
 }
-let seed = {}, restoring = true, metaT = null;
+let seed = {}, restoring = true, metaT = null, metaFlush = null;
+// パックの設定（パック名・並び順・編集内容）は少し待ってからまとめて保存。パックを切り替えるときは flushMeta で先に書く
 function saveMeta() {
   if (restoring) return;
-  clearTimeout(metaT);
-  metaT = setTimeout(() => IDB.set('packmeta', {
+  const id = P.cur, pk = curPack(), m = {
     root: $('#root').value,
     order, edits: Object.fromEntries(charts.map(c => [c.id, { group: c.group, author: c.author, outName: c.outName || '', outDir: c.outDir || '', outAudio: c.outAudio || '' }]))
-  }).catch(storeErr), 300);
+  };
+  if (pk && pk.name !== m.root) { pk.name = m.root; renderPacks(); }
+  clearTimeout(metaT);
+  metaFlush = () => { metaFlush = null; IDB.set('packmeta:' + id, m).catch(storeErr); savePacks(); };
+  metaT = setTimeout(metaFlush, 300);
 }
+function flushMeta() { clearTimeout(metaT); if (metaFlush) metaFlush(); }
 let files = [], charts = [], order = [], msgs = [];
 const AUDIO = /\.(ogg|mp3|wav|opus|flac)$/i;
 const JUNK = /(^|\/)(__MACOSX\/|\.DS_Store$|\._|Thumbs\.db$)/;
 async function addFiles(list) {
-  msgs = []; const n0 = files.length;
+  msgs = []; const pid = P.cur, add = [];
   for (const f of list) {
     if (JUNK.test(f.name)) continue;
     const data = new Uint8Array(await f.arrayBuffer());
     if (/\.zip$/i.test(f.name)) {
-      try { const zb = f.name.replace(/\.zip$/i, ''); for (const x of await readZip(data)) if (!JUNK.test(x.path)) files.push({ path: zb + '/' + x.path, data: x.data }); }
+      try { const zb = f.name.replace(/\.zip$/i, ''); for (const x of await readZip(data)) if (!JUNK.test(x.path)) add.push({ path: zb + '/' + x.path, data: x.data }); }
       catch (e) { msgs.push(`${f.name}：読み込めません`); }
-    } else files.push({ path: f.name, data });
+    } else add.push({ path: f.name, data });
   }
-  rebuild(); saveFiles(files.slice(n0));
+  saveFiles(add, pid);
+  if (P.cur !== pid) return; // 読み込み中に別のパックへ切り替えた
+  // 同じパスのファイルは置き換える
+  const np = new Set(add.map(f => f.path)); files = [...files.filter(f => !np.has(f.path)), ...add];
+  rebuild();
 }
 function rebuild() {
   const prev = new Map(charts.map(c => [c.id, c])), dirs = new Map();
@@ -128,7 +153,7 @@ function calcSameAudio() {
 const sameAudio = () => audioSame;
 function render() {
   const plan = makePlan(charts, order, opt()), n = charts.length, g = new Set(plan.map(p => p.chart.group.trim())).size, has = n > 0;
-  $('#drop').classList.toggle('mini', has); $('#clear').hidden = !has; $('#packBody').hidden = !has;
+  $('#drop').classList.toggle('mini', has); $('#clear').hidden = !has && P.list.length < 2 && !(curPack() || {}).roomId; $('#packBody').hidden = !has;
   $('#addBtn').firstChild.textContent = has ? '追加' : 'ファイル';
   if (has && isFlat() && !sameAudio()) msgs = [...msgs.filter(m => !m.startsWith('音源')), '音源が譜面ごとに異なります。1曲目の音源を共有します'];
   else msgs = msgs.filter(m => !m.startsWith('音源'));
@@ -156,7 +181,7 @@ function removeChart(id) {
   const gone = files.filter(f => f.path === id || (!others.length && inDir(f))).map(f => f.path);
   files = files.filter(f => !gone.includes(f.path));
   order = order.filter(x => x !== id); editId = null; delArm = null;
-  IDB.delFiles(gone).catch(storeErr);
+  IDB.delFiles(P.cur, gone).catch(storeErr);
   rebuild();
 }
 $('#list').addEventListener('click', e => {
@@ -250,7 +275,7 @@ function saveTja(id, text) {
   const c = charts.find(x => x.id === id), f = files.find(x => x.path === id); if (!c || !f) return;
   if (c.text.includes('\r\n')) text = text.replace(/\r?\n/g, '\r\n');
   f.data = encodeText(text, c.enc);
-  IDB.putFiles([f]).catch(storeErr);
+  IDB.putFiles(P.cur, [f]).catch(storeErr);
   rebuild();
 }
 function shDelReset() { shDelArm = false; clearTimeout(shDelT); const b = $('#shDel'); b.classList.remove('arm'); b.textContent = '削除'; }
@@ -280,7 +305,65 @@ $('#list').addEventListener('change', e => { const g = e.target.dataset.g; if (g
 $('#list').addEventListener('input', e => { const a = e.target.dataset.a; if (a) { charts.find(x => x.id === a).author = e.target.value; saveMeta(); } });
 $('#root').addEventListener('input', saveMeta);
 $('#fFiles').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
-$('#clear').onclick = () => { closeSheet(false); files = []; charts = []; order = []; msgs = []; render(); saveFiles(); };
+/* 譜面パックの切り替え（大会ごとに分ける） */
+function renderPacks() {
+  $('#packs').innerHTML = P.list.map(pk => `<button class="chip" data-pk="${esc(pk.id)}" aria-pressed="${pk.id === P.cur}"${pk.roomId ? ' title="公開済みの大会あり"' : ''}>${pk.roomId ? CLOUD : ''}${esc(pk.name || '無題')}</button>`).join('')
+    + '<button class="chip dash" data-pk="">＋ 新しいパック</button>';
+}
+async function loadPack(id) {
+  restoring = true; files = []; charts = []; order = []; msgs = []; seed = {}; editId = null; delArm = null; ren = null; render();
+  try {
+    const [recs, m] = await Promise.all([IDB.allFiles(id), IDB.get('packmeta:' + id)]);
+    const f = await Promise.all((recs || []).map(async r => ({ path: r.path, data: new Uint8Array(await r.blob.arrayBuffer()) })));
+    if (P.cur !== id) return; // 読み込み中にまた切り替えた
+    $('#root').value = (m && m.root) ?? (curPack() || {}).name ?? '譜面パック';
+    files = f; seed = (m && m.edits) || {}; order = (m && m.order) || []; rebuild(); seed = {};
+    restoring = false; // 読めなかったときは、保存済みの設定を上書きしないよう保存を止めたままにする
+  } catch (e) { storeErr(e); }
+  if (P.cur !== id) return;
+  render(); renderPacks();
+}
+async function switchPack(id, { fromRoom = false } = {}) {
+  if (id === P.cur || !P.list.some(x => x.id === id)) return;
+  flushMeta(); closeSheet(false); clrReset();
+  // 空のパック（ファイルなし・大会なし）は、離れるときに片付ける
+  const old = curPack();
+  if (old && !files.length && !old.roomId) { P.list = P.list.filter(x => x !== old); IDB.del('packmeta:' + old.id).catch(() => {}); }
+  P.cur = id; savePacks(); renderPacks();
+  await loadPack(id);
+  // パックに結び付いた大会があれば、公開画面もその大会にする
+  const pk = curPack();
+  if (!fromRoom && pk && pk.roomId && pk.roomId !== H.roomId && online) selectRoom(pk.roomId);
+}
+function newPack() {
+  const names = new Set(P.list.map(x => x.name)); let name = '譜面パック', k = 2;
+  while (names.has(name)) name = '譜面パック' + k++;
+  const pk = { id: newPackId(), name, roomId: null };
+  P.list.push(pk); switchPack(pk.id);
+}
+// パックの削除：2回押しで確定。公開済みの大会は消えない
+async function deletePack() {
+  const pk = curPack(); if (!pk) return;
+  flushMeta(); closeSheet(false);
+  IDB.clearFiles(pk.id).catch(storeErr); IDB.del('packmeta:' + pk.id).catch(() => {});
+  P.list = P.list.filter(x => x !== pk);
+  if (!P.list.length) P.list.push({ id: newPackId(), name: '譜面パック', roomId: null });
+  P.cur = null; files = [];
+  await switchPack(P.list[0].id);
+}
+$('#packs').addEventListener('click', e => {
+  const b = e.target.closest('[data-pk]'); if (!b) return;
+  if (b.dataset.pk) return switchPack(b.dataset.pk);
+  if (!files.length && !(curPack() || {}).roomId) return; // 今のパックが空ならそれを使う
+  newPack();
+});
+let clrArm = false, clrT = null;
+const CLR_HTML = $('#clear').innerHTML;
+function clrReset() { clrArm = false; clearTimeout(clrT); const b = $('#clear'); b.classList.remove('arm'); b.innerHTML = CLR_HTML; }
+$('#clear').onclick = () => {
+  if (!clrArm) { clrArm = true; const b = $('#clear'); b.classList.add('arm'); b.textContent = 'パックを削除'; clrT = setTimeout(clrReset, 3000); return; }
+  clrReset(); deletePack();
+};
 $('#shuffle').onclick = () => shuffle();
 const dz = $('#drop');
 ['dragenter', 'dragover'].forEach(t => dz.addEventListener(t, e => { e.preventDefault(); dz.classList.add('on'); }));
@@ -309,10 +392,19 @@ $('#dlZip').onclick = () => {
   fillSongs();
   save(root + '.zip', new Blob(makeZip(out), { type: 'application/zip' }));
 };
-$('#toPub').onclick = () => {
-  // 曲目が今の大会と同じ（並べ替えだけ）なら更新、違えば新しい大会として開く
-  const key = a => a.map(s => s.name).sort().join('\n');
-  if (H.roomId && key(mapping().map(m => ({ name: m.title }))) !== key(parseSongs(H.songs))) newRoom();
+$('#toPub').onclick = async () => {
+  // パックごとに大会を1つ持つ。公開済みならその大会を更新、まだなら新しい大会として開く
+  const pk = curPack(), key = a => a.map(s => s.name).sort().join('\n');
+  const linked = new Set(P.list.filter(x => x !== pk && x.roomId).map(x => x.roomId));
+  let ok = false;
+  if (pk.roomId) {
+    ok = pk.roomId === H.roomId || (online && await selectRoom(pk.roomId));
+    if (!ok && online) { pk.roomId = null; savePacks(); renderPacks(); } // 大会が消えていた
+  } else if (H.roomId && !linked.has(H.roomId) && key(mapping().map(m => ({ name: m.title }))) === key(parseSongs(H.songs))) {
+    // 旧版で公開した大会（曲目が同じ）は、このパックの大会にする
+    pk.roomId = H.roomId; savePacks(); renderPacks(); ok = true;
+  }
+  if (!ok) { if (H.roomId) newRoom(); H.packFor = pk.id; }
   fillSongs(); if (!$('#pName').value.trim()) $('#pName').value = $('#root').value; saveH(); view = 'pub'; show();
 };
 
@@ -338,6 +430,7 @@ function saveH() { Object.assign(H, { name: $('#pName').value, pass: $('#pPass')
 $$('[data-clr]').forEach(b => b.onclick = () => { $('#' + b.dataset.clr).value = ''; saveH(); });
 function updPubBtn() { $('#pubBtn').textContent = H.roomId ? '更新' : '公開'; $('#pDel').hidden = !H.roomId; }
 let myList = [];
+function unlinkRooms(gone) { let ch = false; for (const pk of P.list) if (pk.roomId && gone(pk.roomId)) { pk.roomId = null; ch = true; } if (ch) { savePacks(); renderPacks(); render(); } }
 async function refreshMyRooms() {
   if (!(await ready)) { $('#myRooms').innerHTML = ''; return; }
   try {
@@ -345,6 +438,7 @@ async function refreshMyRooms() {
     const ids = new Set(myList.map(r => r.id)); let gone = false;
     for (const k of Object.keys(H.scMap)) if (k && k !== H.roomId && !ids.has(k)) { delete H.scMap[k]; gone = true; }
     if (gone) store('taikai-host', H);
+    unlinkRooms(x => !ids.has(x)); // 消えた大会とのつながりを外す
   } catch (e) { myList = []; }
   $('#myRooms').innerHTML = myList.map(r => `<button class="chip" data-r="${esc(r.id)}" aria-pressed="${r.id === H.roomId}">${r.open ? '<i class="d"></i>' : ''}${esc(r.name || '無題')}</button>`).join('')
     + `<button class="chip dash" data-r="" aria-pressed="${!H.roomId}">＋ 新しい大会</button>`;
@@ -353,19 +447,22 @@ $('#myRooms').addEventListener('click', async e => {
   const b = e.target.closest('[data-r]'); if (!b) return;
   const id = b.dataset.r;
   if (!id) { if (!H.roomId) return; $('#songs').value = ''; newRoom(); return; }
-  else {
-    const r = await S.loadRoom(id); if (!r) return;
-    const authors = r.authors || [];
-    Object.assign(H, { roomId: id, name: r.name || '', pass: r.pass || '', open: !!r.open, pubPass: r.pass || '', startAt: r.startAt || null, endAt: r.endAt || null }); setTimes();
-    H.songs = (r.titles || []).map((t, i) => t + (authors[i] ? ' / ' + authors[i] : '')).join('\n');
-    H.pubSongs = (r.titles || []).map((t, i) => ({ name: t, author: authors[i] || '' }));
-    $('#pName').value = H.name; $('#pPass').value = H.pass; $('#songs').value = H.songs; $('#pOpen').checked = H.open;
-  }
-  pDelReset(); saveH(); loadSc(); watch(); refreshMyRooms();
+  // 大会を選んだら、その大会のパックにも切り替える
+  if (await selectRoom(id)) { const pk = P.list.find(x => x.roomId === id); if (pk && pk.id !== P.cur) switchPack(pk.id, { fromRoom: true }); }
 });
+async function selectRoom(id) {
+  const r = await S.loadRoom(id); if (!r) return false;
+  const authors = r.authors || [];
+  Object.assign(H, { roomId: id, name: r.name || '', pass: r.pass || '', open: !!r.open, pubPass: r.pass || '', startAt: r.startAt || null, endAt: r.endAt || null, packFor: null }); setTimes();
+  H.songs = (r.titles || []).map((t, i) => t + (authors[i] ? ' / ' + authors[i] : '')).join('\n');
+  H.pubSongs = (r.titles || []).map((t, i) => ({ name: t, author: authors[i] || '' }));
+  $('#pName').value = H.name; $('#pPass').value = H.pass; $('#songs').value = H.songs; $('#pOpen').checked = H.open;
+  pDelReset(); saveH(); loadSc(); watch(); refreshMyRooms();
+  return true;
+}
 // 新しい大会（未公開）の状態にする。曲目は呼び出し側で決める
 function newRoom() {
-  Object.assign(H, { roomId: null, name: '', pass: '', open: true, pubPass: null, startAt: null, endAt: null, pubSongs: null });
+  Object.assign(H, { roomId: null, name: '', pass: '', open: true, pubPass: null, startAt: null, endAt: null, pubSongs: null, packFor: null });
   $('#pName').value = ''; $('#pPass').value = ''; $('#pOpen').checked = true; setTimes();
   delete H.scMap['']; saveH(); loadSc(); watch(); refreshMyRooms();
 }
@@ -382,6 +479,7 @@ $('#pDel').onclick = async () => {
   const id = H.roomId; pDelReset(); $('#pDel').disabled = true;
   try {
     await S.deleteRoom(id);
+    unlinkRooms(x => x === id);
     delete H.scMap[id]; $('#songs').value = ''; newRoom();
   } catch (er) { console.error(er); flash($('#pDel'), '削除できませんでした', 1600); }
   $('#pDel').disabled = false;
@@ -412,6 +510,8 @@ $('#pubBtn').onclick = async e => {
     const wasNew = !H.roomId;
     const res = await S.publish({ roomId: H.roomId, name: $('#pName').value.trim(), pass: $('#pPass').value.trim(), titles: songs.map(s => s.name), authors: songs.map(s => s.author), open: $('#pOpen').checked, startAt: H.startAt, endAt: H.endAt });
     H.roomId = res.id;
+    // 「公開へ」から作った大会は、そのパックに結び付ける
+    if (wasNew && H.packFor) { const pk = P.list.find(x => x.id === H.packFor); if (pk) { pk.roomId = res.id; savePacks(); renderPacks(); render(); } H.packFor = null; }
     if (wasNew && H.scMap['']) { H.scMap[H.roomId] = H.scMap['']; delete H.scMap['']; }
     // 手入力の採点も、曲目の並べ替え・追加・削除に合わせて行を並べ直す（届いた採点はサーバー側で並べ直し済み）
     if (!wasNew && H.pubSongs) {
@@ -618,13 +718,18 @@ $('#jSend').onclick = async e => {
 
 async function restorePack() {
   try {
-    const [recs, m] = await Promise.all([IDB.allFiles(), IDB.get('packmeta')]);
-    const f = await Promise.all((recs || []).map(async r => ({ path: r.path, data: new Uint8Array(await r.blob.arrayBuffer()) })));
-    if (m) {
-      $('#root').value = m.root ?? $('#root').value;
+    const saved = await IDB.get('packs');
+    if (saved && saved.list && saved.list.length) P = saved;
+    else {
+      // 旧形式（パック1つ）からの移行：ファイルは IDB の更新時に p0 へ移してある
+      const m = await IDB.get('packmeta');
+      P = { cur: 'p0', list: [{ id: 'p0', name: (m && m.root) || '譜面パック', roomId: null }] };
+      if (m) { await IDB.set('packmeta:p0', m); IDB.del('packmeta').catch(() => {}); }
+      await IDB.set('packs', P);
     }
-    if (f && f.length) { files = f; seed = (m && m.edits) || {}; order = (m && m.order) || []; rebuild(); seed = {}; }
+    if (!curPack()) P.cur = P.list[0].id;
   } catch (e) { storeErr(e); }
-  restoring = false; render();
+  renderPacks();
+  await loadPack(P.cur);
 }
 renderSc(); render(); updPubBtn(); fromHash(); watch(); restorePack();
