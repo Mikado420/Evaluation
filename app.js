@@ -528,12 +528,15 @@ $('#pubBtn').onclick = async e => {
 };
 
 /* 提出の受信 */
-let unsub = null, subs = [];
+let unsub = null, subs = [], watchGen = 0;
+// 大会を切り替えたら前の受信は止め、遅れて届いた前の大会の採点は捨てる（別の大会の集計に混ざらないように）
 async function watch() {
+  const g = ++watchGen, room = H.roomId;
   if (unsub) { unsub(); unsub = null; }
   subs = []; renderSubs();
-  if (!H.roomId || H.pubPass == null || !(await ready)) return;
-  unsub = await S.watchSubs(H.roomId, H.pubPass, list => { subs = list; renderSubs(); syncScorers(); });
+  if (!room || H.pubPass == null || !(await ready) || g !== watchGen) return;
+  const off = await S.watchSubs(room, H.pubPass, list => { if (g !== watchGen || H.roomId !== room) return; subs = list; renderSubs(); syncScorers(); });
+  if (g !== watchGen) off(); else unsub = off;
 }
 function renderSubs() {
   $('#subN').textContent = subs.length;
