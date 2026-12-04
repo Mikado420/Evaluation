@@ -25,7 +25,7 @@ function poll(fn, cb, ms) {
   let on = true, t = null;
   const tick = async () => {
     if (!on) return;
-    try { cb(await fn()); } catch (e) {}
+    try { const d = await fn(); if (on) cb(d); } catch (e) {} // 止めたあとに届いた応答は捨てる
     if (on) t = setTimeout(tick, document.hidden ? ms * 4 : ms);
   };
   tick();

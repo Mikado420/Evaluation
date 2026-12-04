@@ -7,7 +7,7 @@
 <script>
 // 新しい版が出ていたら、URL を変えて読み込み直す（ホーム画面のアプリでも古い画面が残らないように）
 (function () {
-  var V='1.10.0';
+  var V='1.11.0';
   function check() {
     fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
       if (!j.v || j.v === V) return;
@@ -52,6 +52,8 @@ main section{padding:14px 0 calc(var(--navh) + 90px)}
 .btn:hover{border-color:var(--ink)}
 .btn.pri{background:var(--acc);border-color:var(--acc);color:var(--on)}
 .btn.ink{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+#packs{margin-bottom:12px}
+.btn.arm{background:var(--acc);border-color:var(--acc);color:var(--on);font-size:14px}
 .btn.done{background:var(--ink);border-color:var(--ink);color:var(--acc)}
 .btn.sm{min-height:36px;padding:0 12px;font-size:14px}
 .btn:disabled{opacity:.35;pointer-events:none}
@@ -114,15 +116,19 @@ textarea{font-family:ui-monospace,Menlo,monospace;font-size:15px;line-height:1.6
 .tr.rt{background:var(--acc);color:var(--on);padding:10px 12px;border:0}.tr.rt small{color:var(--on)}
 .tr.fd span{font-weight:900}
 .tr.fl{padding-left:24px}.tr.fl span{font-weight:500}
-button.tr.fl{cursor:pointer}button.tr.fl:hover{background:var(--card)}button.tr.fl span::after{content:"  ›";color:var(--mute)}
+button.tr{cursor:pointer}button.tr:hover{background:var(--card)}button.tr[data-view] span::after{content:"  ›";color:var(--mute)}
+button.tr[data-rn] span::after{content:"  ✎";color:var(--mute);font-weight:500}
 .tr.au span::before{content:"♪ ";color:var(--mute)}
+.tr.ren{gap:6px;padding-top:5px;padding-bottom:5px}.tr.ren small{font-weight:700;color:var(--ink)}.tr.ren input{flex:1;padding:6px 10px;font-size:15px;border-color:var(--ink)}
 /* sheet */
 .sheet{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.55);display:flex;justify-content:center;align-items:flex-end}
 .sh{background:var(--bg);width:min(100%,860px);max-height:88vh;height:88vh;display:flex;flex-direction:column;border-top:4px solid var(--acc);padding-bottom:env(safe-area-inset-bottom)}
 .sh.auto{height:auto}
 .sh-h{display:flex;align-items:center;gap:10px;padding:12px 16px}.sh-h b{flex:1;font-weight:900;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sh-t{display:flex;align-items:center;gap:12px;padding:0 16px 10px;border-bottom:1px solid var(--line)}.sh-t span{font:600 13px var(--num);color:var(--mute)}
-#shB{flex:1;overflow:auto;margin:0;padding:12px 16px;font:14px/1.6 ui-monospace,Menlo,monospace;white-space:pre;tab-size:4}
+.sh-t{display:flex;align-items:center;gap:8px;padding:0 16px 10px;border-bottom:1px solid var(--line)}.sh-t span{font:600 13px var(--num);color:var(--mute);margin-right:auto;margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sh-n{display:flex;align-items:center;gap:8px;padding:0 16px 10px}.sh-n .ci{flex:1;min-width:0}.sh-n .ci input{flex:1;width:auto;min-width:0}.sh-n .ci span{font:600 14px var(--num);color:var(--mute)}
+#shB,#shTa{flex:1;overflow:auto;margin:0;padding:12px 16px;font:14px/1.6 ui-monospace,Menlo,monospace;white-space:pre;tab-size:4}
+#shTa{border:0;resize:none;background:var(--card);min-height:0}
 .ln{display:inline-block;width:3.2em;color:var(--mute);user-select:none;text-align:right;margin-right:12px}
 .sh-b{padding:12px 16px 16px;display:grid;gap:10px}
 /* pub */
@@ -206,6 +212,7 @@ button.tr.fl{cursor:pointer}button.tr.fl:hover{background:var(--card)}button.tr.
 
 <main class="wrap">
 <section id="pack">
+  <div class="chips" id="packs"></div>
   <div class="drop" id="drop">
     <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg></div>
     <b id="dropT">TJA・音源・ZIP</b>
@@ -276,8 +283,10 @@ button.tr.fl{cursor:pointer}button.tr.fl:hover{background:var(--card)}button.tr.
 
 <div class="sheet" id="sheet" hidden><div class="sh">
   <div class="sh-h"><b id="shT"></b><button class="btn" id="shX" aria-label="閉じる"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-  <div class="sh-t"><div class="chips" id="shSeg"><button class="chip" data-s="out" aria-pressed="true">出力</button><button class="chip" data-s="src" aria-pressed="false">元</button></div><span id="shE"></span></div>
+  <div class="sh-n"><label class="ci"><input type="text" id="shName" aria-label="ファイル名" autocomplete="off" spellcheck="false"><span>.tja</span></label><button class="del" id="shDel">削除</button></div>
+  <div class="sh-t"><div class="chips" id="shSeg"><button class="chip" data-s="out" aria-pressed="true">出力</button><button class="chip" data-s="src" aria-pressed="false">元</button></div><span id="shE"></span><button class="del" id="shCancel" hidden>取消</button><button class="del" id="shEdit">編集</button></div>
   <pre id="shB"></pre>
+  <textarea id="shTa" hidden wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="TJAの中身"></textarea>
 </div></div>
 
 <div class="sheet" id="scSheet" hidden><div class="sh auto">
@@ -312,7 +321,7 @@ button.tr.fl{cursor:pointer}button.tr.fl:hover{background:var(--card)}button.tr.
   <button data-v="judge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg>評価</button>
 </div></nav>
 
-<script src="core.js?v=1.10.0"></script>
-<script type="module" src="app.js?v=1.10.0"></script>
+<script src="core.js?v=1.11.0"></script>
+<script type="module" src="app.js?v=1.11.0"></script>
 </body>
 </html>
